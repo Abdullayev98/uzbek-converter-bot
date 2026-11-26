@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -29,6 +30,8 @@ DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8080
 DEFAULT_WEBHOOK_PATH = "/webhook"
 WEBHOOK_SECRET_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+# 512 MB RAM bilan bir vaqtning o‘zida bir nechta og‘ir .docx fayllar xotirani to‘ldirib yubormasligi uchun
+_DOCX_SEMAPHORE = asyncio.Semaphore(1)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -142,28 +145,38 @@ async def handle_document(message: Message, bot: Bot) -> None:
     status_msg = await message.answer("⏳ Fayl qayta ishlanmoqda, biroz kuting...")
 
     try:
-        with tempfile.TemporaryDirectory(prefix="uzb_conv_") as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            input_path = tmp_path / "input.docx"
-            output_name = build_output_filename(file_name)
-            output_path = tmp_path / "output.docx"
+        async with _DOCX_SEMAPHORE:
+            with tempfile.TemporaryDirectory(prefix="uzb_conv_") as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                input_path = tmp_path / "input.docx"
+                output_name = build_output_filename(file_name)
+                output_path = tmp_path / "output.docx"
 
-            await bot.download(document, destination=input_path)
+                await bot.download(document, destination=input_path)
 
-            if not input_path.exists() or input_path.stat().st_size == 0:
-                await status_msg.edit_text("⚠️ Yuborilgan fayl bo‘sh ko‘rinadi. Boshqa fayl yuborib ko‘ring.")
-                return
+                if not input_path.exists() or input_path.stat().st_size == 0:
+                    await status_msg.edit_text("⚠️ Yuborilgan fayl bo‘sh ko‘rinadi. Boshqa fayl yuborib ko‘ring.")
+                    return
 
-            await asyncio.to_thread(convert_docx, input_path, output_path)
+                try:
+                    await asyncio.to_thread(convert_docx, input_path, output_path)
+                finally:
+                    # Kirish fayli endi kerak emas — yuklashdan oldin disk/tmpfs dan darhol o‘chiramiz
+                    input_path.unlink(missing_ok=True)
 
-            await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.UPLOAD_DOCUMENT)
-            result_file = FSInputFile(path=output_path, filename=output_name)
-            await message.answer_document(
-                document=result_file,
-                caption="✅ Tayyor! Matnlar yangi belgilarga (Ö, Ğ, Ş, Ç) o‘girildi.",
-            )
+                try:
+                    await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.UPLOAD_DOCUMENT)
+                    result_file = FSInputFile(path=output_path, filename=output_name)
+                    await message.answer_document(
+                        document=result_file,
+                        caption="✅ Tayyor! Matnlar yangi belgilarga (Ö, Ğ, Ş, Ç) o‘girildi.",
+                    )
+                finally:
+                    # Chiquvchi faylni yuborib bo‘lishimiz bilan darhol o‘chiramiz
+                    output_path.unlink(missing_ok=True)
 
-        await status_msg.delete()
+        with suppress(Exception):
+            await status_msg.delete()
     except (BadZipFile, PackageNotFoundError):
         logger.warning("Yaroqsiz yoki shikastlangan .docx fayl: %s", file_name)
         await status_msg.edit_text(

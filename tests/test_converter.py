@@ -243,3 +243,86 @@ class TestBotHelpers:
                 assert unauthorized_resp.status == 401
 
         asyncio.run(run_test())
+
+    def test_handle_document_cleans_up_temp_files_immediately(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from bot import handle_document
+
+        sample_docx = tmp_path / "sample.docx"
+        doc = Document()
+        doc.add_paragraph("O‘zbekiston shahri")
+        doc.save(sample_docx)
+
+        isolated_tmp = tmp_path / "isolated_tmp"
+        isolated_tmp.mkdir()
+        monkeypatch.setattr("tempfile.tempdir", str(isolated_tmp))
+
+        async def fake_download(_document: object, destination: Path) -> None:
+            destination.write_bytes(sample_docx.read_bytes())
+
+        observed_during_upload: dict[str, bool] = {}
+
+        async def fake_answer_document(*, document: object, caption: str) -> None:
+            file_path = Path(getattr(document, "path"))
+            observed_during_upload["output_exists"] = file_path.exists()
+            observed_during_upload["input_exists"] = (file_path.parent / "input.docx").exists()
+
+        status_msg = SimpleNamespace(
+            edit_text=AsyncMock(),
+            delete=AsyncMock(),
+        )
+        message = SimpleNamespace(
+            document=SimpleNamespace(file_name="O‘zbek.docx", file_size=sample_docx.stat().st_size),
+            chat=SimpleNamespace(id=1),
+            answer=AsyncMock(return_value=status_msg),
+            answer_document=AsyncMock(side_effect=fake_answer_document),
+        )
+        bot = SimpleNamespace(
+            download=AsyncMock(side_effect=fake_download),
+            send_chat_action=AsyncMock(),
+        )
+
+        asyncio.run(handle_document(message, bot))
+
+        assert observed_during_upload == {"output_exists": True, "input_exists": False}
+        assert list(isolated_tmp.iterdir()) == []
+        status_msg.delete.assert_awaited_once()
+
+    def test_handle_document_cleans_up_on_invalid_docx(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from bot import handle_document
+
+        isolated_tmp = tmp_path / "isolated_tmp_err"
+        isolated_tmp.mkdir()
+        monkeypatch.setattr("tempfile.tempdir", str(isolated_tmp))
+
+        async def fake_download(_document: object, destination: Path) -> None:
+            destination.write_bytes(b"not-a-valid-docx-zip")
+
+        status_msg = SimpleNamespace(
+            edit_text=AsyncMock(),
+            delete=AsyncMock(),
+        )
+        message = SimpleNamespace(
+            document=SimpleNamespace(file_name="broken.docx", file_size=20),
+            chat=SimpleNamespace(id=1),
+            answer=AsyncMock(return_value=status_msg),
+            answer_document=AsyncMock(),
+        )
+        bot = SimpleNamespace(
+            download=AsyncMock(side_effect=fake_download),
+            send_chat_action=AsyncMock(),
+        )
+
+        asyncio.run(handle_document(message, bot))
+
+        assert list(isolated_tmp.iterdir()) == []
+        status_msg.edit_text.assert_awaited_once()

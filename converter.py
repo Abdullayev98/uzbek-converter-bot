@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import re
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -164,30 +165,35 @@ def convert_docx(input_path: str | Path, output_path: str | Path) -> Path:
     dst = Path(output_path)
 
     doc = Document(str(src))
+    try:
+        # Asosiy tanadagi paragraflar va jadvallar
+        for paragraph in _iter_container_paragraphs(doc.paragraphs, doc.tables):
+            convert_paragraph(paragraph)
 
-    # Asosiy tanadagi paragraflar va jadvallar
-    for paragraph in _iter_container_paragraphs(doc.paragraphs, doc.tables):
-        convert_paragraph(paragraph)
+        # Sarlavha va kolontitullar (har bir bo‘lim uchun)
+        for section in doc.sections:
+            header_footer_parts = (
+                section.header,
+                section.footer,
+                section.first_page_header,
+                section.first_page_footer,
+                section.even_page_header,
+                section.even_page_footer,
+            )
+            for part in header_footer_parts:
+                if not part.is_linked_to_previous:
+                    for paragraph in _iter_container_paragraphs(part.paragraphs, part.tables):
+                        convert_paragraph(paragraph)
 
-    # Sarlavha va kolontitullar (har bir bo‘lim uchun)
-    for section in doc.sections:
-        header_footer_parts = (
-            section.header,
-            section.footer,
-            section.first_page_header,
-            section.first_page_footer,
-            section.even_page_header,
-            section.even_page_footer,
-        )
-        for part in header_footer_parts:
-            if not part.is_linked_to_previous:
-                for paragraph in _iter_container_paragraphs(part.paragraphs, part.tables):
-                    convert_paragraph(paragraph)
+        # Shakl / rasm ichidagi matn qutilari
+        for paragraph in _iter_textbox_paragraphs(doc):
+            convert_paragraph(paragraph)
 
-    # Shakl / rasm ichidagi matn qutilari
-    for paragraph in _iter_textbox_paragraphs(doc):
-        convert_paragraph(paragraph)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        doc.save(str(dst))
+    finally:
+        # lxml XML daraxtini darhol xotiradan bo‘shatish (512 MB RAM cheklovi uchun)
+        del doc
+        gc.collect()
 
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(dst))
     return dst
